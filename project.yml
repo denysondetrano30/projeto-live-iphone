@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.10.0"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "0.11.0"
+    CURRENT_PROJECT_VERSION: "11"
 packages:
   # libsrt (licença MPL 2.0) empacotada para iPhone pelo projeto HaishinKit. O app comprime e
   # empacota o vídeo ele mesmo e usa só o SRT dela (veja App/SRTSender.swift).

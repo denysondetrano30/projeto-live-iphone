@@ -309,12 +309,36 @@ final class H264Encoder {
     private var session: VTCompressionSession?
     private var output: Output?
     private var forceKeyFrame = true
+    /// Internet piorou (26/11): taxa menor enquanto o Wi-Fi estiver fraco (o tamanho da imagem não
+    /// muda, para a câmera não encolher nas entradas do computador).
+    private var low = false
+    static let normalBitRate = 6_000_000
+    static let lowBitRate = 2_500_000
 
     func start(output: @escaping Output) {
         lock.lock()
         self.output = output
         forceKeyFrame = true
+        let session = self.session
+        let wasLow = low
+        low = false
         lock.unlock()
+        if wasLow, let session {
+            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                     value: NSNumber(value: Self.normalBitRate))
+        }
+    }
+
+    /// Taxa menor (true) ou normal (false), na hora, sem recriar o codificador.
+    func setLow(_ value: Bool) {
+        lock.lock()
+        low = value
+        let session = self.session
+        lock.unlock()
+        if let session {
+            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                     value: NSNumber(value: value ? Self.lowBitRate : Self.normalBitRate))
+        }
     }
 
     func stop() {
@@ -336,7 +360,8 @@ final class H264Encoder {
         if session == nil {
             session = makeSession(
                 width: Int32(CVPixelBufferGetWidth(imageBuffer)),
-                height: Int32(CVPixelBufferGetHeight(imageBuffer))
+                height: Int32(CVPixelBufferGetHeight(imageBuffer)),
+                bitRate: low ? Self.lowBitRate : Self.normalBitRate
             )
         }
         let session = self.session
@@ -367,7 +392,7 @@ final class H264Encoder {
         }
     }
 
-    private func makeSession(width: Int32, height: Int32) -> VTCompressionSession? {
+    private func makeSession(width: Int32, height: Int32, bitRate: Int) -> VTCompressionSession? {
         var newSession: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil,
@@ -387,7 +412,7 @@ final class H264Encoder {
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
-            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: 6_000_000)),
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitRate)),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: 30)),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 30)),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 1)),

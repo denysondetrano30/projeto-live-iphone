@@ -65,6 +65,11 @@ final class PCLink: ObservableObject {
         control.onVoice = { [weak self] text in
             self?.intercom?.setVoice(text, cable: false)
         }
+        control.onQuality = { [weak self] low in
+            guard let self else { return }
+            self.encoder.setLow(low)
+            self.control.confirmQuality(low: low)
+        }
         control.onCommand = { [weak self] number, text in
             guard let self else { return }
             self.inbox?.receive(number: number, text: text) { [weak self] in

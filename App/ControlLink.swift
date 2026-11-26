@@ -26,6 +26,8 @@ final class ControlLink {
     var onAudio: ((IntercomLink.WifiRoute?) -> Void)?
     /// Intercom: quem está falando ("-" = ninguém).
     var onVoice: ((String) -> Void)?
+    /// Internet piorou (26/11): o computador pede taxa menor (true) ou a volta à normal (false).
+    var onQuality: ((Bool) -> Void)?
 
     private struct Target: Equatable {
         let host: String
@@ -59,6 +61,14 @@ final class ControlLink {
             self.target = newTarget
             self.connect()
             self.startTimer()
+        }
+    }
+
+    /// Confirma ao computador a qualidade que está indo agora ("QUAL LOW" = menor, "QUAL MAX" = normal).
+    func confirmQuality(low: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.authenticated else { return }
+            self.send(low ? "QUAL LOW" : "QUAL MAX")
         }
     }
 
@@ -168,10 +178,13 @@ final class ControlLink {
             send("HELLO \(proof) \(target.cameraName)")
         } else if line == "OK" {
             authenticated = true
+            onQuality?(false) // conexão nova: o computador espera a qualidade normal
         } else if line == "TALLY on" {
             setTally(true)
         } else if line == "TALLY off" {
             setTally(false)
+        } else if line == "QUAL LOW" || line == "QUAL MAX" {
+            onQuality?(line == "QUAL LOW")
         } else if let command = DirectorInbox.parse(line) {
             onCommand?(command.number, command.text)
         } else if line.hasPrefix("AUDIO ") {
