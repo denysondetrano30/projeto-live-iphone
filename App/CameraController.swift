@@ -14,9 +14,22 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     @Published private(set) var status: Status = .starting
+    /// Uma lente para o botão (0,5 / 1× / 2 / 3): o rótulo e o zoom da câmera que corresponde a ela.
+    struct Lens: Hashable {
+        let label: String
+        let factor: CGFloat
+    }
+
+    /// Zoom da câmera (o 1.0 é a lente mais aberta do aparelho; com ultra-angular, ela é o "0,5").
     @Published private(set) var zoomFactor: CGFloat = 1.0
     @Published private(set) var maxZoom: CGFloat = 1.0
-    @Published private(set) var isLocked = false
+    /// Quanto vale o "1×" no zoom da câmera (2.0 quando o aparelho tem ultra-angular).
+    @Published private(set) var baseZoom: CGFloat = 1.0
+    @Published private(set) var lenses: [Lens] = []
+    /// Travas (14/12): cor = balanço de branco; luz = exposição; foco = toque longo na imagem.
+    @Published private(set) var colorLocked = false
+    @Published private(set) var lightLocked = false
+    @Published private(set) var focusLocked = false
 
     let session = AVCaptureSession()
 
@@ -30,10 +43,12 @@ final class CameraController: NSObject, ObservableObject {
     private var frameSink: ((CMSampleBuffer) -> Void)?
     private var device: AVCaptureDevice?
     private var maxZoomOnQueue: CGFloat = 1.0
-    private var lockedOnQueue = false
+    private var colorLockedOnQueue = false
+    private var lightLockedOnQueue = false
     private var pinchStartZoom: CGFloat = 1.0
 
-    /// Zoom máximo que oferecemos, mesmo que a câmera aceite mais (acima disso a imagem fica ruim).
+    /// Zoom máximo que oferecemos (em "×", a partir da lente normal), mesmo que a câmera aceite mais
+    /// (acima disso a imagem fica ruim).
     private let zoomLimit: CGFloat = 6.0
 
     // MARK: - Ligar a câmera
@@ -63,6 +78,17 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Saiu da conta: desliga a câmera (nada sai para o live sem login).
+    func stop() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            self.publishStatus(.starting)
+        }
+    }
+
     private func configureAndRun() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -89,11 +115,10 @@ final class CameraController: NSObject, ObservableObject {
             session.sessionPreset = .hd1920x1080
         }
 
-        // Em aparelhos com lente de zoom (como o 8 Plus), a câmera dupla troca sozinha
-        // para essa lente a partir do 2x, e a imagem fica mais nítida.
-        let dualCamera = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
-        let wideCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-        guard let camera = dualCamera ?? wideCamera else {
+        // A câmera "virtual" do aparelho troca sozinha de lente conforme o zoom: ultra-angular
+        // (0,5), normal (1×) e tele (2 ou 3), quando o celular tem. No 8 Plus: normal + tele.
+        let types: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
+        guard let camera = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: .back) }).first else {
             throw CameraError.noCamera
         }
         let input = try AVCaptureDeviceInput(device: camera)
@@ -113,7 +138,7 @@ final class CameraController: NSObject, ObservableObject {
             connection.videoOrientation = .landscapeRight
         }
 
-        // Leitor de QR code para o pareamento. Fica desligado até tocar em Parear.
+        // Leitor de QR code para conectar ao live. Só liga na tela de conectar.
         if session.canAddOutput(metadataOutput) {
             session.addOutput(metadataOutput)
             metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
@@ -130,13 +155,31 @@ final class CameraController: NSObject, ObservableObject {
         if camera.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
             camera.whiteBalanceMode = .continuousAutoWhiteBalance
         }
-        camera.unlockForConfiguration()
-
-        let maxZoom = min(camera.activeFormat.videoMaxZoomFactor, zoomLimit)
+        // Lentes: o zoom em que a câmera troca de lente diz onde fica cada uma.
+        let switches = camera.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+        let hasUltraWide = camera.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
+        let hasTele = camera.constituentDevices.contains { $0.deviceType == .builtInTelephotoCamera }
+        let base: CGFloat = hasUltraWide ? (switches.first ?? 2.0) : 1.0
+        let maxZoom = min(camera.activeFormat.videoMaxZoomFactor, zoomLimit * base)
+        var lenses: [Lens] = []
+        if hasUltraWide {
+            lenses.append(Lens(label: "0,5", factor: 1.0))
+        }
+        lenses.append(Lens(label: "1×", factor: base))
+        if hasTele, let tele = switches.last, tele > base {
+            lenses.append(Lens(label: Self.label(tele / base), factor: tele))
+        } else if base * 2 <= maxZoom {
+            lenses.append(Lens(label: "2", factor: base * 2))
+        }
         maxZoomOnQueue = maxZoom
+        camera.videoZoomFactor = base
         DispatchQueue.main.async {
             self.maxZoom = maxZoom
+            self.baseZoom = base
+            self.lenses = lenses
+            self.zoomFactor = base
         }
+        camera.unlockForConfiguration()
     }
 
     private func publishStatus(_ newStatus: Status) {
@@ -211,9 +254,19 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Foco e exposição
+    /// "2" para 2.0, "2,5" para 2.5.
+    private static func label(_ value: CGFloat) -> String {
+        let rounded = (value * 10).rounded() / 10
+        if rounded == rounded.rounded() {
+            return String(Int(rounded))
+        }
+        return String(format: "%.1f", Double(rounded)).replacingOccurrences(of: ".", with: ",")
+    }
 
-    /// Toque na tela: foca e mede a luz naquele ponto, e solta a trava se estiver ligada.
+    // MARK: - Foco, luz e cor
+
+    /// Toque na imagem: foca naquele ponto (e mede a luz ali, se a luz não estiver travada).
+    /// Solta a trava de foco do toque longo.
     func focus(at devicePoint: CGPoint) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.device else { return }
@@ -225,19 +278,17 @@ final class CameraController: NSObject, ObservableObject {
                 if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
                 }
-                if device.isExposurePointOfInterestSupported {
-                    device.exposurePointOfInterest = devicePoint
-                }
-                if device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                if !self.lightLockedOnQueue {
+                    if device.isExposurePointOfInterestSupported {
+                        device.exposurePointOfInterest = devicePoint
+                    }
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
                 }
                 device.unlockForConfiguration()
-                self.lockedOnQueue = false
                 DispatchQueue.main.async {
-                    self.isLocked = false
+                    self.focusLocked = false
                 }
             } catch {
                 // Ignorado: o próximo toque tenta de novo.
@@ -245,38 +296,68 @@ final class CameraController: NSObject, ObservableObject {
         }
     }
 
-    /// Trava (ou solta) foco, exposição e balanço de branco, para a imagem não ficar mudando no culto.
-    func toggleLock() {
+    /// Toque longo: foca naquele ponto e trava o foco (como no app Câmera do iPhone).
+    func lockFocus(at devicePoint: CGPoint) {
         sessionQueue.async { [weak self] in
             guard let self, let device = self.device else { return }
-            let lock = !self.lockedOnQueue
             do {
                 try device.lockForConfiguration()
-                if lock {
-                    if device.isFocusModeSupported(.locked) {
-                        device.focusMode = .locked
-                    }
-                    if device.isExposureModeSupported(.locked) {
-                        device.exposureMode = .locked
-                    }
-                    if device.isWhiteBalanceModeSupported(.locked) {
-                        device.whiteBalanceMode = .locked
-                    }
-                } else {
-                    if device.isFocusModeSupported(.continuousAutoFocus) {
-                        device.focusMode = .continuousAutoFocus
-                    }
-                    if device.isExposureModeSupported(.continuousAutoExposure) {
-                        device.exposureMode = .continuousAutoExposure
-                    }
-                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                        device.whiteBalanceMode = .continuousAutoWhiteBalance
-                    }
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                }
+                // .autoFocus foca uma vez e depois fica parado.
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
                 }
                 device.unlockForConfiguration()
-                self.lockedOnQueue = lock
                 DispatchQueue.main.async {
-                    self.isLocked = lock
+                    self.focusLocked = true
+                }
+            } catch {
+                // Ignorado.
+            }
+        }
+    }
+
+    /// Trava (ou solta) a cor: o balanço de branco para de mudar sozinho.
+    func toggleColorLock() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.device else { return }
+            let lock = !self.colorLockedOnQueue
+            do {
+                try device.lockForConfiguration()
+                if lock, device.isWhiteBalanceModeSupported(.locked) {
+                    device.whiteBalanceMode = .locked
+                } else if !lock, device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                device.unlockForConfiguration()
+                self.colorLockedOnQueue = lock
+                DispatchQueue.main.async {
+                    self.colorLocked = lock
+                }
+            } catch {
+                // Ignorado: o usuário pode tocar de novo.
+            }
+        }
+    }
+
+    /// Trava (ou solta) a luz: a exposição para de mudar sozinha.
+    func toggleLightLock() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.device else { return }
+            let lock = !self.lightLockedOnQueue
+            do {
+                try device.lockForConfiguration()
+                if lock, device.isExposureModeSupported(.locked) {
+                    device.exposureMode = .locked
+                } else if !lock, device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+                self.lightLockedOnQueue = lock
+                DispatchQueue.main.async {
+                    self.lightLocked = lock
                 }
             } catch {
                 // Ignorado: o usuário pode tocar de novo.

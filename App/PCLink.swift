@@ -25,12 +25,14 @@ final class PCLink: ObservableObject {
     }
 
     static let port = 9000
-    static let appVersion = "0.10"
+    static let appVersion = "0.12"
 
     @Published private(set) var state: State = .starting
     @Published private(set) var pairing: Pairing?
     /// true enquanto o OBS estiver mostrando esta câmera no Programa (pelo Wi-Fi).
     @Published private(set) var onAir = false
+    /// true enquanto a câmera estiver na prévia do somun live (borda verde).
+    @Published private(set) var inPreview = false
 
     /// Nome fixo desta câmera, por exemplo "Câmera iPhone 4F2A". É sorteado na primeira vez.
     let cameraName: String = PCLink.makeCameraName()
@@ -57,6 +59,11 @@ final class PCLink: ObservableObject {
         control.onTally = { [weak self] value in
             DispatchQueue.main.async {
                 self?.onAir = value
+            }
+        }
+        control.onPreview = { [weak self] value in
+            DispatchQueue.main.async {
+                self?.inPreview = value
             }
         }
         control.onAudio = { [weak self] route in

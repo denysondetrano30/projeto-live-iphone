@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.11.0"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "0.12.0"
+    CURRENT_PROJECT_VERSION: "12"
 packages:
   # libsrt (licença MPL 2.0) empacotada para iPhone pelo projeto HaishinKit. O app comprime e
   # empacota o vídeo ele mesmo e usa só o SRT dela (veja App/SRTSender.swift).
@@ -32,13 +32,19 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Support/Info.plist
       properties:
-        CFBundleDisplayName: Projeto Live
-        NSCameraUsageDescription: O Projeto Live usa a câmera para mandar a imagem para o computador da transmissão e para ler o QR code de pareamento.
-        NSLocalNetworkUsageDescription: O Projeto Live usa a rede local para mandar a imagem da câmera para o OBS no computador da transmissão.
-        NSMicrophoneUsageDescription: O Projeto Live manda o som do microfone junto com a imagem para o OBS (o técnico decide se ele entra na transmissão) e usa o microfone no intercom, enquanto você segura "Segure para falar". A conversa do intercom não vai para a transmissão.
+        CFBundleDisplayName: somun cam
+        NSCameraUsageDescription: O somun cam usa a câmera para mandar a imagem para o somun live e para ler o QR code do live.
+        NSLocalNetworkUsageDescription: O somun cam usa a rede local para mandar a imagem da câmera para o somun live no computador da transmissão.
+        NSMicrophoneUsageDescription: O somun cam manda o som do microfone junto com a imagem para o somun live (o técnico decide se ele entra na transmissão) e usa o microfone no intercom, enquanto você segura "falar". A conversa do intercom não vai para a transmissão.
+        UIAppFonts:
+          - Outfit-ExtraLight.ttf
+          - Outfit-Regular.ttf
+          - Outfit-SemiBold.ttf
+          - Outfit-ExtraBold.ttf
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         # Só deitado: a transmissão é 16:9 e o vertical é recortado no PC.

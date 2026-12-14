@@ -25,6 +25,8 @@ final class USBLink: ObservableObject {
     @Published private(set) var isConnected = false
     /// true enquanto o OBS estiver mostrando esta câmera no Programa (pelo cabo).
     @Published private(set) var onAir = false
+    /// true enquanto a câmera estiver na prévia do somun live (pelo cabo).
+    @Published private(set) var inPreview = false
 
     private let queue = DispatchQueue(label: "projetolive.usb")
     private var listener: NWListener?
@@ -130,6 +132,9 @@ final class USBLink: ObservableObject {
             switch state {
             case .ready:
                 self.sendControl("HELLO usb \(self.cameraName)")
+                if let who = Account.linkName() {
+                    self.sendControl("WHO \(who)")
+                }
                 self.receiveControl(on: newConnection)
             case .failed, .cancelled:
                 self.controlConnection = nil
@@ -162,6 +167,8 @@ final class USBLink: ObservableObject {
             notifyTally(true)
         } else if line == "TALLY off" {
             notifyTally(false)
+        } else if line == "PREVIEW on" || line == "PREVIEW off" {
+            notifyPreview(line == "PREVIEW on")
         } else if let reply = PhoneClock.timeReply(line) {
             sendControl(reply)
         } else if line.hasPrefix("VOICE ") {
@@ -224,6 +231,7 @@ final class USBLink: ObservableObject {
         connection = nil
         notify(false)
         notifyTally(false)
+        notifyPreview(false)
     }
 
     /// Lê os avisos que o OBS manda pelo cabo (uma linha de texto por aviso).
@@ -236,6 +244,8 @@ final class USBLink: ObservableObject {
                         self.notifyTally(true)
                     } else if line == "TALLY off" {
                         self.notifyTally(false)
+                    } else if line == "PREVIEW on" || line == "PREVIEW off" {
+                        self.notifyPreview(line == "PREVIEW on")
                     }
                 }
             }
@@ -286,6 +296,14 @@ final class USBLink: ObservableObject {
     private func notify(_ connected: Bool) {
         DispatchQueue.main.async { [weak self] in
             self?.isConnected = connected
+        }
+    }
+
+    private func notifyPreview(_ value: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            if self?.inPreview != value {
+                self?.inPreview = value
+            }
         }
     }
 

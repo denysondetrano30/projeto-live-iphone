@@ -6,6 +6,7 @@ import UIKit
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var onTap: (CGPoint) -> Void
+    var onLongPress: (CGPoint) -> Void = { _ in }
     var onPinch: (CGFloat, UIGestureRecognizer.State) -> Void
     var onOrientation: (AVCaptureVideoOrientation) -> Void
 
@@ -13,6 +14,7 @@ struct CameraPreview: UIViewRepresentable {
         let view = PreviewView()
         view.previewLayer.session = session
         view.onTap = onTap
+        view.onLongPress = onLongPress
         view.onPinch = onPinch
         view.onOrientation = onOrientation
         return view
@@ -20,6 +22,7 @@ struct CameraPreview: UIViewRepresentable {
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
         uiView.onTap = onTap
+        uiView.onLongPress = onLongPress
         uiView.onPinch = onPinch
         uiView.onOrientation = onOrientation
         uiView.updateOrientation()
@@ -37,6 +40,7 @@ final class PreviewView: UIView {
     }
 
     var onTap: ((CGPoint) -> Void)?
+    var onLongPress: ((CGPoint) -> Void)?
     var onPinch: ((CGFloat, UIGestureRecognizer.State) -> Void)?
     var onOrientation: ((AVCaptureVideoOrientation) -> Void)?
 
@@ -47,6 +51,9 @@ final class PreviewView: UIView {
         previewLayer.videoGravity = .resizeAspect
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:))))
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.6
+        addGestureRecognizer(longPress)
     }
 
     required init?(coder: NSCoder) {
@@ -85,6 +92,12 @@ final class PreviewView: UIView {
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         let layerPoint = gesture.location(in: self)
         onTap?(previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint))
+    }
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let layerPoint = gesture.location(in: self)
+        onLongPress?(previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint))
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {

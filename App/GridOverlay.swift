@@ -3,12 +3,15 @@ import SwiftUI
 /// Desenha a grade de terços e, com o celular deitado, o recorte vertical 9:16 do meio da imagem.
 struct GridOverlay: View {
     let landscape: Bool
+    /// Nos ajustes (14/12): cada um liga e desliga separado; os dois começam desligados.
+    var thirds = true
+    var vertical = true
 
     var body: some View {
         GeometryReader { geometry in
             let video = Self.videoRect(in: geometry.size, landscape: landscape)
             ZStack {
-                if landscape {
+                if landscape && vertical {
                     let verticalWidth = video.height * 9.0 / 16.0
                     let sideWidth = (video.width - verticalWidth) / 2.0
 
@@ -23,13 +26,13 @@ struct GridOverlay: View {
                         .position(x: video.maxX - sideWidth / 2.0, y: video.midY)
 
                     Rectangle()
-                        .stroke(Color.yellow.opacity(0.9), lineWidth: 2)
+                        .stroke(Color.white.opacity(0.85), lineWidth: 2)
                         .frame(width: verticalWidth, height: video.height)
                         .position(x: video.midX, y: video.midY)
 
-                    Text("Vertical 9:16")
-                        .font(.caption.bold())
-                        .foregroundColor(.yellow)
+                    Text("9:16")
+                        .font(Theme.font(12, .semibold))
+                        .foregroundColor(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.black.opacity(0.6))
@@ -38,10 +41,12 @@ struct GridOverlay: View {
                         .position(x: video.midX, y: video.minY + 76)
                 }
 
-                ThirdsGrid()
-                    .stroke(Color.white.opacity(0.35), lineWidth: 1)
-                    .frame(width: video.width, height: video.height)
-                    .position(x: video.midX, y: video.midY)
+                if thirds {
+                    ThirdsGrid()
+                        .stroke(Color.white.opacity(0.35), lineWidth: 1)
+                        .frame(width: video.width, height: video.height)
+                        .position(x: video.midX, y: video.midY)
+                }
             }
         }
     }

@@ -8,7 +8,9 @@ import Network
 ///
 /// - OBS → app: `PL1 <desafio>`
 /// - app → OBS: `HELLO <HMAC-SHA256(senha do QR code, desafio) em hex> <nome da câmera>`
-/// - OBS → app: `OK`, depois `TALLY on` (no ar) ou `TALLY off` sempre que mudar
+/// - app → OBS: `WHO <nome do voluntário>` logo depois do HELLO (somun cam, 14/12)
+/// - OBS → app: `OK`, depois `TALLY on` (no ar) ou `TALLY off` sempre que mudar, e `PREVIEW on/off`
+///   (na prévia: borda verde; somun live a partir de 14/12)
 /// - OBS → app: `CMD <número> <texto>` (aviso do diretor); app → OBS: `ACK <número>` no "Entendi"
 /// - OBS → app: `AUDIO <porta UDP> <ficha>` e `VOICE <quem fala>` (intercom, veja `IntercomLink`)
 /// - OBS → app: `TIME <hora do PC>`; app → OBS: `TIME <hora do PC> <hora do iPhone>` (sincronia,
@@ -20,6 +22,8 @@ import Network
 final class ControlLink {
     /// Chamado (na fila do canal) quando a câmera entra (true) ou sai (false) do ar.
     var onTally: ((Bool) -> Void)?
+    /// Chamado (na fila do canal) quando a câmera entra (true) ou sai (false) da prévia.
+    var onPreview: ((Bool) -> Void)?
     /// Chamado (na fila do canal) com cada aviso do diretor.
     var onCommand: ((UInt32, String) -> Void)?
     /// Intercom: caminho da voz pelo Wi-Fi (nil quando o canal cai).
@@ -47,6 +51,7 @@ final class ControlLink {
     private var reader = LineReader()
     private var authenticated = false
     private var tally = false
+    private var preview = false
     private var lastReceived = Date.distantPast
     private var lastSent = Date.distantPast
     private var lastConnect = Date.distantPast
@@ -88,6 +93,7 @@ final class ControlLink {
             self.timer = nil
             self.disconnect()
             self.setTally(false)
+            self.setPreview(false)
             self.onAudio?(nil)
             self.onVoice?("-")
         }
@@ -140,6 +146,7 @@ final class ControlLink {
     private func lost() {
         disconnect()
         setTally(false)
+        setPreview(false)
         onAudio?(nil)
         onVoice?("-")
     }
@@ -176,6 +183,9 @@ final class ControlLink {
             )
             let proof = code.map { String(format: "%02x", $0) }.joined()
             send("HELLO \(proof) \(target.cameraName)")
+            if let who = Account.linkName() {
+                send("WHO \(who)")
+            }
         } else if line == "OK" {
             authenticated = true
             onQuality?(false) // conexão nova: o computador espera a qualidade normal
@@ -183,6 +193,8 @@ final class ControlLink {
             setTally(true)
         } else if line == "TALLY off" {
             setTally(false)
+        } else if line == "PREVIEW on" || line == "PREVIEW off" {
+            setPreview(line == "PREVIEW on")
         } else if line == "QUAL LOW" || line == "QUAL MAX" {
             onQuality?(line == "QUAL LOW")
         } else if let command = DirectorInbox.parse(line) {
@@ -209,6 +221,12 @@ final class ControlLink {
         guard let connection else { return }
         lastSent = Date()
         connection.send(content: Data((text + "\n").utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func setPreview(_ value: Bool) {
+        guard value != preview else { return }
+        preview = value
+        onPreview?(value)
     }
 
     private func setTally(_ value: Bool) {
