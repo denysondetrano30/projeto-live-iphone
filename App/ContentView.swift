@@ -349,12 +349,12 @@ struct CameraScreen: View {
                     HStack(spacing: 3) {
                         Image(systemName: batteryIcon)
                             .font(.system(size: 13, weight: .semibold))
-                        Text("\(Int((battery * 100).rounded()))%")
+                        Text(verbatim: "\(Int((battery * 100).rounded()))%")
                             .font(Theme.font(13, .semibold).monospacedDigit())
                     }
                     .foregroundColor(battery < 0.15 ? Theme.red : Theme.gray2)
                 }
-                Text("\(camera.pro.height)p\(camera.pro.fps)")
+                Text(verbatim: "\(camera.pro.height)p\(camera.pro.fps)")
                     .font(Theme.font(13, .semibold).monospacedDigit())
                     .foregroundColor(Theme.gray2)
             }
@@ -721,7 +721,7 @@ struct SettingsView: View {
                             Text("Resolução")
                             Spacer()
                             ForEach([1080, 720], id: \.self) { height in
-                                Button("\(height)p") { camera.setFormat(height: height) }
+                                Button(String(height) + "p") { camera.setFormat(height: height) }
                                     .buttonStyle(ChipButtonStyle(active: camera.pro.height == height))
                             }
                         }
@@ -730,7 +730,7 @@ struct SettingsView: View {
                             Text("Quadros por segundo")
                             Spacer()
                             ForEach(camera.pro.fpsOptions, id: \.self) { fps in
-                                Button("\(fps)") { camera.setFormat(fps: fps) }
+                                Button(String(fps)) { camera.setFormat(fps: fps) }
                                     .buttonStyle(ChipButtonStyle(active: camera.pro.fps == fps))
                             }
                         }

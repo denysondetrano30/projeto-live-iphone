@@ -14,18 +14,22 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     @Published private(set) var status: Status = .starting
-    /// Uma lente para o botão (0,5 / 1× / 2 / 3): o rótulo e o zoom da câmera que corresponde a ela.
+    /// Uma lente de verdade do aparelho (0,5 / 1× / 2 / 3). `ratio` = quanto ela aproxima em relação à normal.
+    /// (15/12) Cada lente é usada sozinha: a câmera "virtual" que troca de lente pelo zoom não aceita ISO,
+    /// obturador, branco nem foco manuais.
     struct Lens: Hashable {
         let label: String
-        let factor: CGFloat
+        let ratio: CGFloat
+        let uniqueID: String
     }
 
-    /// Zoom da câmera (o 1.0 é a lente mais aberta do aparelho; com ultra-angular, ela é o "0,5").
+    /// Zoom digital dentro da lente escolhida (1.0 = sem zoom).
     @Published private(set) var zoomFactor: CGFloat = 1.0
     @Published private(set) var maxZoom: CGFloat = 1.0
-    /// Quanto vale o "1×" no zoom da câmera (2.0 quando o aparelho tem ultra-angular).
+    /// 1 / ratio da lente atual: o zoom "de verdade" mostrado é zoomFactor / baseZoom.
     @Published private(set) var baseZoom: CGFloat = 1.0
     @Published private(set) var lenses: [Lens] = []
+    @Published private(set) var currentLens: Lens?
     /// Controles Pro (14/12, estilo Blackmagic): o que está valendo agora (em A, o que a câmera escolheu).
     @Published private(set) var pro = ProState()
     /// Ferramentas de imagem (zebra, realce de foco, histograma), calculadas dos quadros.
@@ -43,10 +47,13 @@ final class CameraController: NSObject, ObservableObject {
     private var frameSink: ((CMSampleBuffer) -> Void)?
     private var device: AVCaptureDevice?
     private var maxZoomOnQueue: CGFloat = 1.0
-    private var baseZoomOnQueue: CGFloat = 1.0
     private var pinchStartZoom: CGFloat = 1.0
     /// O que o operador escolheu (A ou manual e os valores). Lido e trocado só na `sessionQueue`.
     private var wanted = ProWanted.load()
+    private var lensDevices: [String: AVCaptureDevice] = [:]
+    private var lensRatioOnQueue: CGFloat = 1.0
+    private var videoInput: AVCaptureDeviceInput?
+    private var outputOrientation: AVCaptureVideoOrientation = .landscapeRight
     private var proTimer: DispatchSourceTimer?
 
     /// Zoom máximo que oferecemos (em "×", a partir da lente normal), mesmo que a câmera aceite mais
@@ -118,18 +125,25 @@ final class CameraController: NSObject, ObservableObject {
             session.sessionPreset = .hd1920x1080
         }
 
-        // A câmera "virtual" do aparelho troca sozinha de lente conforme o zoom: ultra-angular
-        // (0,5), normal (1×) e tele (2 ou 3), quando o celular tem. No 8 Plus: normal + tele.
-        let types: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
-        guard let camera = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: .back) }).first else {
+        // As lentes de verdade (15/12): ultra-angular (0,5), normal (1×) e tele (2 ou 3), quando o celular tem.
+        let lenses = discoverLenses()
+        guard let first = lenses.first(where: { $0.ratio == 1 }) ?? lenses.first,
+              let camera = lensDevices[first.uniqueID] else {
             throw CameraError.noCamera
         }
-        let input = try AVCaptureDeviceInput(device: camera)
+        let chosen = lenses.first(where: { $0.label == wanted.lensLabel }) ?? first
+        let input = try AVCaptureDeviceInput(device: lensDevices[chosen.uniqueID] ?? camera)
         guard session.canAddInput(input) else {
             throw CameraError.cannotUseCamera
         }
         session.addInput(input)
-        device = camera
+        videoInput = input
+        device = input.device
+        lensRatioOnQueue = chosen.ratio
+        DispatchQueue.main.async {
+            self.lenses = lenses
+            self.currentLens = chosen
+        }
 
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
@@ -148,50 +162,108 @@ final class CameraController: NSObject, ObservableObject {
             metadataOutput.metadataObjectTypes = []
         }
 
-        try camera.lockForConfiguration()
-        if camera.isFocusModeSupported(.continuousAutoFocus) {
-            camera.focusMode = .continuousAutoFocus
+        prepareDeviceOnQueue()
+
+        startProTimer()
+    }
+
+    /// Acha as lentes traseiras e quanto cada uma aproxima (pela câmera virtual, que sabe onde troca).
+    private func discoverLenses() -> [Lens] {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera, .builtInTelephotoCamera],
+            mediaType: .video, position: .back)
+        var ultra: AVCaptureDevice?
+        var wide: AVCaptureDevice?
+        var tele: AVCaptureDevice?
+        for candidate in discovery.devices {
+            switch candidate.deviceType {
+            case .builtInUltraWideCamera: ultra = ultra ?? candidate
+            case .builtInWideAngleCamera: wide = wide ?? candidate
+            case .builtInTelephotoCamera: tele = tele ?? candidate
+            default: break
+            }
         }
-        if camera.isExposureModeSupported(.continuousAutoExposure) {
-            camera.exposureMode = .continuousAutoExposure
+        // Quanto a tele aproxima: a virtual diz em que zoom troca de lente.
+        var teleRatio: CGFloat = 2
+        let virtuals: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualCamera]
+        if let virtual = virtuals.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: .back) }).first {
+            let switches = virtual.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+            let hasUltra = virtual.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
+            let base: CGFloat = hasUltra ? (switches.first ?? 2) : 1
+            if let last = switches.last, last / base > 1.2 {
+                teleRatio = last / base
+            }
         }
-        if camera.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-            camera.whiteBalanceMode = .continuousAutoWhiteBalance
-        }
-        // Lentes: o zoom em que a câmera troca de lente diz onde fica cada uma.
-        let switches = camera.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
-        let hasUltraWide = camera.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
-        let hasTele = camera.constituentDevices.contains { $0.deviceType == .builtInTelephotoCamera }
-        let base: CGFloat = hasUltraWide ? (switches.first ?? 2.0) : 1.0
-        let maxZoom = min(camera.activeFormat.videoMaxZoomFactor, zoomLimit * base)
         var lenses: [Lens] = []
-        if hasUltraWide {
-            lenses.append(Lens(label: "0,5", factor: 1.0))
+        lensDevices = [:]
+        if let ultra {
+            lenses.append(Lens(label: "0,5", ratio: 0.5, uniqueID: ultra.uniqueID))
+            lensDevices[ultra.uniqueID] = ultra
         }
-        lenses.append(Lens(label: "1×", factor: base))
-        if hasTele, let tele = switches.last, tele > base {
-            lenses.append(Lens(label: Self.label(tele / base), factor: tele))
-        } else if base * 2 <= maxZoom {
-            lenses.append(Lens(label: "2", factor: base * 2))
+        if let wide {
+            lenses.append(Lens(label: "1×", ratio: 1, uniqueID: wide.uniqueID))
+            lensDevices[wide.uniqueID] = wide
         }
-        maxZoomOnQueue = maxZoom
-        baseZoomOnQueue = base
-        camera.videoZoomFactor = base
+        if let tele {
+            lenses.append(Lens(label: Self.label(teleRatio), ratio: teleRatio, uniqueID: tele.uniqueID))
+            lensDevices[tele.uniqueID] = tele
+        }
+        return lenses
+    }
+
+    /// Depois de ligar uma lente: formato, o que estava em manual, zoom sem digital, orientação.
+    private func prepareDeviceOnQueue() {
+        guard let camera = device else { return }
+        if let connection = videoOutput.connection(with: .video), connection.isVideoOrientationSupported {
+            connection.videoOrientation = outputOrientation
+        }
+        applyFormatOnQueue()
+        do {
+            try camera.lockForConfiguration()
+            camera.videoZoomFactor = 1
+            camera.unlockForConfiguration()
+        } catch {
+        }
+        let maxZoom = maxZoomOnQueue
+        let base = 1 / lensRatioOnQueue
         DispatchQueue.main.async {
             self.maxZoom = maxZoom
             self.baseZoom = base
-            self.lenses = lenses
-            self.zoomFactor = base
+            self.zoomFactor = 1
         }
-        camera.unlockForConfiguration()
-
-        // Formato (resolução e quadros por segundo dos ajustes) e o que estava em manual da última vez.
-        applyFormatOnQueue()
         applyExposureOnQueue()
         applyWhiteBalanceOnQueue()
         applyFocusOnQueue()
         applyStabilizationOnQueue()
-        startProTimer()
+        readProOnQueue()
+    }
+
+    /// Botão de lente: troca a câmera ligada (a imagem para um instante).
+    func selectLens(_ lens: Lens) {
+        sessionQueue.async { [weak self] in
+            guard let self, let newDevice = self.lensDevices[lens.uniqueID],
+                  newDevice.uniqueID != self.device?.uniqueID else { return }
+            guard let newInput = try? AVCaptureDeviceInput(device: newDevice) else { return }
+            self.session.beginConfiguration()
+            if let old = self.videoInput {
+                self.session.removeInput(old)
+            }
+            if self.session.canAddInput(newInput) {
+                self.session.addInput(newInput)
+                self.videoInput = newInput
+                self.device = newDevice
+                self.lensRatioOnQueue = lens.ratio
+            } else if let old = self.videoInput {
+                self.session.addInput(old)
+            }
+            self.session.commitConfiguration()
+            self.wanted.lensLabel = lens.label
+            self.wanted.save()
+            self.prepareDeviceOnQueue()
+            DispatchQueue.main.async {
+                self.currentLens = lens
+            }
+        }
     }
 
     private func publishStatus(_ newStatus: Status) {
@@ -203,8 +275,9 @@ final class CameraController: NSObject, ObservableObject {
     /// Gira os quadros enviados ao PC junto com o celular, para a imagem nunca chegar de cabeça para baixo.
     func setVideoOrientation(_ orientation: AVCaptureVideoOrientation) {
         sessionQueue.async { [weak self] in
-            guard let self,
-                  let connection = self.videoOutput.connection(with: .video),
+            guard let self else { return }
+            self.outputOrientation = orientation
+            guard let connection = self.videoOutput.connection(with: .video),
                   connection.isVideoOrientationSupported,
                   connection.videoOrientation != orientation else {
                 return
@@ -420,8 +493,31 @@ struct ProWanted: Codable {
     var height = 1080
     var fps = 30
     var stabilize = false
+    var lensLabel = "1×"
 
     private static let key = "somun.pro"
+
+    init() {}
+
+    /// Lê o que estiver guardado; o que faltar (versão antiga) fica no padrão.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ProWanted()
+        isoAuto = (try? c.decodeIfPresent(Bool.self, forKey: .isoAuto)) ?? d.isoAuto
+        iso = (try? c.decodeIfPresent(Float.self, forKey: .iso)) ?? d.iso
+        shutterAuto = (try? c.decodeIfPresent(Bool.self, forKey: .shutterAuto)) ?? d.shutterAuto
+        shutter = (try? c.decodeIfPresent(Double.self, forKey: .shutter)) ?? d.shutter
+        whiteAuto = (try? c.decodeIfPresent(Bool.self, forKey: .whiteAuto)) ?? d.whiteAuto
+        kelvin = (try? c.decodeIfPresent(Float.self, forKey: .kelvin)) ?? d.kelvin
+        tint = (try? c.decodeIfPresent(Float.self, forKey: .tint)) ?? d.tint
+        focusAuto = (try? c.decodeIfPresent(Bool.self, forKey: .focusAuto)) ?? d.focusAuto
+        lens = (try? c.decodeIfPresent(Float.self, forKey: .lens)) ?? d.lens
+        focusFromLens = false
+        height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? d.height
+        fps = (try? c.decodeIfPresent(Int.self, forKey: .fps)) ?? d.fps
+        stabilize = (try? c.decodeIfPresent(Bool.self, forKey: .stabilize)) ?? d.stabilize
+        lensLabel = (try? c.decodeIfPresent(String.self, forKey: .lensLabel)) ?? d.lensLabel
+    }
 
     static func load() -> ProWanted {
         guard let data = UserDefaults.standard.data(forKey: key),
@@ -619,7 +715,7 @@ extension CameraController {
                 device.activeVideoMinFrameDuration = frame
                 device.activeVideoMaxFrameDuration = frame
             }
-            maxZoomOnQueue = min(device.activeFormat.videoMaxZoomFactor, zoomLimitValue * baseZoomOnQueue)
+            maxZoomOnQueue = min(device.activeFormat.videoMaxZoomFactor, max(zoomLimitValue / lensRatioOnQueue, 1))
             if device.videoZoomFactor > maxZoomOnQueue {
                 device.videoZoomFactor = maxZoomOnQueue
             }

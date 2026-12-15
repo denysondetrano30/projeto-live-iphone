@@ -60,8 +60,10 @@ struct ProCell: View {
                 Text(caption)
                     .font(Theme.font(10, .semibold))
                     .foregroundColor(Theme.gray)
+                    .lineLimit(1)
+                    .fixedSize()
                 HStack(spacing: 3) {
-                    Text(value)
+                    Text(verbatim: value)
                         .font(Theme.font(14, .semibold).monospacedDigit())
                         .foregroundColor(.white)
                         .lineLimit(1)
@@ -72,6 +74,7 @@ struct ProCell: View {
                     }
                 }
             }
+            .fixedSize()
             .padding(.horizontal, 5)
             .frame(minWidth: 44, minHeight: 40)
             .background(selected ? Theme.panel2 : Color.clear)
@@ -102,6 +105,7 @@ struct ProBar: View {
             cell(.lens, "Lente", ProText.zoom(camera.zoomFactor, base: camera.baseZoom), false)
         }
         .padding(.horizontal, 4)
+        .fixedSize()
         .background(Theme.black.opacity(0.6))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
@@ -171,9 +175,9 @@ struct ProPanel: View {
                 HStack(spacing: 6) {
                     ForEach(camera.lenses, id: \.self) { lens in
                         Button(lens.label) {
-                            camera.setZoom(lens.factor, smooth: true)
+                            camera.selectLens(lens)
                         }
-                        .buttonStyle(ChipButtonStyle(active: abs(camera.zoomFactor - lens.factor) < 0.05))
+                        .buttonStyle(ChipButtonStyle(active: camera.currentLens == lens))
                     }
                     Spacer()
                     Text(ProText.aperture(pro.aperture))
