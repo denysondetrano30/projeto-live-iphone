@@ -143,6 +143,8 @@ struct CameraScreen: View {
     @State private var showSettings = false
     @State private var battery: Float = -1
     @State private var hasWifi = true
+    /// A janelinha aberta da barra Pro (ISO, Obturador…), ou nenhuma.
+    @State private var openControl: ProControl?
 
     private let clock = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
@@ -155,11 +157,20 @@ struct CameraScreen: View {
                 ZStack {
                     CameraPreview(
                         session: camera.session,
-                        onTap: { point in camera.focus(at: point) },
+                        onTap: { point in
+                            if openControl != nil {
+                                openControl = nil
+                            } else {
+                                camera.focus(at: point)
+                            }
+                        },
                         onLongPress: { point in camera.lockFocus(at: point) },
                         onPinch: { scale, state in camera.pinch(scale: scale, state: state) },
                         onOrientation: { orientation in camera.setVideoOrientation(orientation) }
                     )
+                    if !connecting {
+                        ProOverlay(analyzer: camera.analyzer)
+                    }
                     if !connecting && (showGrid || showVertical) {
                         GridOverlay(landscape: landscape, thirds: showGrid, vertical: showVertical)
                             .allowsHitTesting(false)
@@ -182,14 +193,27 @@ struct CameraScreen: View {
                 statusMessage
                 VStack(spacing: 8) {
                     topBar
-                    HStack {
+                    HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 6) {
+                            Text(cameraTitle)
+                                .font(Theme.font(13, .semibold))
+                                .foregroundColor(Theme.gray2)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Theme.black.opacity(0.5))
+                                .clipShape(Capsule())
                             if let notice {
                                 chip(notice, icon: "checkmark")
                             }
                             if let speaking = intercom.speaking {
                                 chip(speaking, icon: "speaker.wave.2.fill")
                             }
+                        }
+                        Spacer()
+                        if let control = openControl {
+                            ProPanel(control: control, camera: camera)
+                                .transition(.opacity)
                         }
                         Spacer()
                     }
@@ -207,6 +231,7 @@ struct CameraScreen: View {
         }
         .animation(.easeInOut(duration: 0.15), value: tally)
         .animation(.easeOut(duration: 0.2), value: inbox.current?.id)
+        .animation(.easeOut(duration: 0.12), value: openControl)
         .onChange(of: inbox.current?.id) { newValue in
             // Vibra só fora do ar: no ar, a vibração poderia tremer a imagem que está saindo na live.
             if newValue != nil && !isOnAir {
@@ -226,6 +251,7 @@ struct CameraScreen: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(
                 account: account,
+                camera: camera,
                 showGrid: $showGrid,
                 showVertical: $showVertical,
                 connectedTo: link.pairing?.sourceName,
@@ -297,29 +323,25 @@ struct CameraScreen: View {
         }
     }
 
+    /// Barra de cima (14/12, controles Pro): "cam." + estado · ISO · Obturador · Branco · Matiz · Foco · Lente ·
+    /// Wi-Fi, bateria e formato · ajustes.
     private var topBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
                 CamMark(size: 17)
-                Text(cameraTitle)
-                    .font(Theme.font(15, .semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
                 stateLabel
+                    .frame(maxWidth: 100, alignment: .leading)
             }
             .padding(.horizontal, 12)
-            .frame(minHeight: 36)
+            .frame(minHeight: 40)
             .background(Theme.black.opacity(0.6))
             .clipShape(Capsule())
 
-            Spacer()
+            ProBar(camera: camera, open: $openControl)
 
-            HStack(spacing: 10) {
-                if camera.baseZoom > 0 {
-                    Text(zoomText)
-                        .font(Theme.font(13, .semibold).monospacedDigit())
-                        .foregroundColor(Theme.gray2)
-                }
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
                 Image(systemName: usb.isConnected ? "cable.connector" : hasWifi ? "wifi" : "wifi.slash")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(usb.isConnected || hasWifi ? Theme.gray2 : Theme.red)
@@ -332,9 +354,12 @@ struct CameraScreen: View {
                     }
                     .foregroundColor(battery < 0.15 ? Theme.red : Theme.gray2)
                 }
+                Text("\(camera.pro.height)p\(camera.pro.fps)")
+                    .font(Theme.font(13, .semibold).monospacedDigit())
+                    .foregroundColor(Theme.gray2)
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 40)
             .background(Theme.black.opacity(0.6))
             .clipShape(Capsule())
 
@@ -344,7 +369,7 @@ struct CameraScreen: View {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 40, height: 40)
                     .background(Theme.black.opacity(0.6))
                     .clipShape(Circle())
             }
@@ -366,11 +391,6 @@ struct CameraScreen: View {
         }
     }
 
-    private var zoomText: String {
-        let value = Double(camera.zoomFactor / max(camera.baseZoom, 0.1))
-        return String(format: "%.1f×", value).replacingOccurrences(of: ".", with: ",")
-    }
-
     private var batteryIcon: String {
         if UIDevice.current.batteryState == .charging { return "battery.100.bolt" }
         if battery > 0.75 { return "battery.100" }
@@ -380,39 +400,14 @@ struct CameraScreen: View {
         return "battery.0"
     }
 
+    /// Embaixo: histograma à esquerda; ferramentas e "falar" à direita.
     private var bottomBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            HStack(spacing: 6) {
-                ForEach(camera.lenses, id: \.self) { lens in
-                    Button(lens.label) {
-                        camera.setZoom(lens.factor, smooth: true)
-                    }
-                    .buttonStyle(ChipButtonStyle(active: abs(camera.zoomFactor - lens.factor) < 0.05))
-                }
-            }
+            ProHistogram(analyzer: camera.analyzer)
 
             Spacer()
 
-            if camera.focusLocked {
-                Button {
-                    camera.focus(at: CGPoint(x: 0.5, y: 0.5))
-                } label: {
-                    Label("foco", systemImage: "lock.fill")
-                }
-                .buttonStyle(ChipButtonStyle(active: true))
-            }
-            Button {
-                camera.toggleColorLock()
-            } label: {
-                Label("cor", systemImage: camera.colorLocked ? "lock.fill" : "lock.open")
-            }
-            .buttonStyle(ChipButtonStyle(active: camera.colorLocked))
-            Button {
-                camera.toggleLightLock()
-            } label: {
-                Label("luz", systemImage: camera.lightLocked ? "lock.fill" : "lock.open")
-            }
-            .buttonStyle(ChipButtonStyle(active: camera.lightLocked))
+            ProTools(camera: camera)
 
             if intercom.isAvailable {
                 talkButton
@@ -684,6 +679,7 @@ struct Viewfinder: View {
 
 struct SettingsView: View {
     @ObservedObject var account: Account
+    @ObservedObject var camera: CameraController
     @Binding var showGrid: Bool
     @Binding var showVertical: Bool
     var connectedTo: String?
@@ -719,6 +715,26 @@ struct SettingsView: View {
                             .buttonStyle(ChipButtonStyle(active: false))
                     }
                     .foregroundColor(Theme.text)
+
+                    group {
+                        HStack {
+                            Text("Resolução")
+                            Spacer()
+                            ForEach([1080, 720], id: \.self) { height in
+                                Button("\(height)p") { camera.setFormat(height: height) }
+                                    .buttonStyle(ChipButtonStyle(active: camera.pro.height == height))
+                            }
+                        }
+                        Divider().background(Theme.line2)
+                        HStack {
+                            Text("Quadros por segundo")
+                            Spacer()
+                            ForEach(camera.pro.fpsOptions, id: \.self) { fps in
+                                Button("\(fps)") { camera.setFormat(fps: fps) }
+                                    .buttonStyle(ChipButtonStyle(active: camera.pro.fps == fps))
+                            }
+                        }
+                    }
 
                     group {
                         Toggle("Grade", isOn: $showGrid)

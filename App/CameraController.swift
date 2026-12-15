@@ -26,10 +26,10 @@ final class CameraController: NSObject, ObservableObject {
     /// Quanto vale o "1×" no zoom da câmera (2.0 quando o aparelho tem ultra-angular).
     @Published private(set) var baseZoom: CGFloat = 1.0
     @Published private(set) var lenses: [Lens] = []
-    /// Travas (14/12): cor = balanço de branco; luz = exposição; foco = toque longo na imagem.
-    @Published private(set) var colorLocked = false
-    @Published private(set) var lightLocked = false
-    @Published private(set) var focusLocked = false
+    /// Controles Pro (14/12, estilo Blackmagic): o que está valendo agora (em A, o que a câmera escolheu).
+    @Published private(set) var pro = ProState()
+    /// Ferramentas de imagem (zebra, realce de foco, histograma), calculadas dos quadros.
+    let analyzer = FrameAnalyzer()
 
     let session = AVCaptureSession()
 
@@ -43,13 +43,16 @@ final class CameraController: NSObject, ObservableObject {
     private var frameSink: ((CMSampleBuffer) -> Void)?
     private var device: AVCaptureDevice?
     private var maxZoomOnQueue: CGFloat = 1.0
-    private var colorLockedOnQueue = false
-    private var lightLockedOnQueue = false
+    private var baseZoomOnQueue: CGFloat = 1.0
     private var pinchStartZoom: CGFloat = 1.0
+    /// O que o operador escolheu (A ou manual e os valores). Lido e trocado só na `sessionQueue`.
+    private var wanted = ProWanted.load()
+    private var proTimer: DispatchSourceTimer?
 
     /// Zoom máximo que oferecemos (em "×", a partir da lente normal), mesmo que a câmera aceite mais
     /// (acima disso a imagem fica ruim).
     private let zoomLimit: CGFloat = 6.0
+    var zoomLimitValue: CGFloat { zoomLimit }
 
     // MARK: - Ligar a câmera
 
@@ -172,6 +175,7 @@ final class CameraController: NSObject, ObservableObject {
             lenses.append(Lens(label: "2", factor: base * 2))
         }
         maxZoomOnQueue = maxZoom
+        baseZoomOnQueue = base
         camera.videoZoomFactor = base
         DispatchQueue.main.async {
             self.maxZoom = maxZoom
@@ -180,6 +184,14 @@ final class CameraController: NSObject, ObservableObject {
             self.zoomFactor = base
         }
         camera.unlockForConfiguration()
+
+        // Formato (resolução e quadros por segundo dos ajustes) e o que estava em manual da última vez.
+        applyFormatOnQueue()
+        applyExposureOnQueue()
+        applyWhiteBalanceOnQueue()
+        applyFocusOnQueue()
+        applyStabilizationOnQueue()
+        startProTimer()
     }
 
     private func publishStatus(_ newStatus: Status) {
@@ -275,10 +287,14 @@ final class CameraController: NSObject, ObservableObject {
                 if device.isFocusPointOfInterestSupported {
                     device.focusPointOfInterest = devicePoint
                 }
+                // Toque = foco automático naquele ponto (sai do foco manual, como no app Câmera).
                 if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
                 }
-                if !self.lightLockedOnQueue {
+                self.wanted.focusAuto = true
+                self.wanted.save()
+                // A luz é medida ali só com ISO e obturador em A.
+                if self.wanted.isoAuto && self.wanted.shutterAuto {
                     if device.isExposurePointOfInterestSupported {
                         device.exposurePointOfInterest = devicePoint
                     }
@@ -287,9 +303,6 @@ final class CameraController: NSObject, ObservableObject {
                     }
                 }
                 device.unlockForConfiguration()
-                DispatchQueue.main.async {
-                    self.focusLocked = false
-                }
             } catch {
                 // Ignorado: o próximo toque tenta de novo.
             }
@@ -310,60 +323,16 @@ final class CameraController: NSObject, ObservableObject {
                     device.focusMode = .autoFocus
                 }
                 device.unlockForConfiguration()
-                DispatchQueue.main.async {
-                    self.focusLocked = true
-                }
+                // Depois de focar, o Foco fica em manual na posição em que parou (o relógio lê).
+                self.wanted.focusAuto = false
+                self.wanted.focusFromLens = true
+                self.wanted.save()
             } catch {
                 // Ignorado.
             }
         }
     }
 
-    /// Trava (ou solta) a cor: o balanço de branco para de mudar sozinho.
-    func toggleColorLock() {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.device else { return }
-            let lock = !self.colorLockedOnQueue
-            do {
-                try device.lockForConfiguration()
-                if lock, device.isWhiteBalanceModeSupported(.locked) {
-                    device.whiteBalanceMode = .locked
-                } else if !lock, device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    device.whiteBalanceMode = .continuousAutoWhiteBalance
-                }
-                device.unlockForConfiguration()
-                self.colorLockedOnQueue = lock
-                DispatchQueue.main.async {
-                    self.colorLocked = lock
-                }
-            } catch {
-                // Ignorado: o usuário pode tocar de novo.
-            }
-        }
-    }
-
-    /// Trava (ou solta) a luz: a exposição para de mudar sozinha.
-    func toggleLightLock() {
-        sessionQueue.async { [weak self] in
-            guard let self, let device = self.device else { return }
-            let lock = !self.lightLockedOnQueue
-            do {
-                try device.lockForConfiguration()
-                if lock, device.isExposureModeSupported(.locked) {
-                    device.exposureMode = .locked
-                } else if !lock, device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                device.unlockForConfiguration()
-                self.lightLockedOnQueue = lock
-                DispatchQueue.main.async {
-                    self.lightLocked = lock
-                }
-            } catch {
-                // Ignorado: o usuário pode tocar de novo.
-            }
-        }
-    }
 }
 
 extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -373,6 +342,7 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         frameSink?(sampleBuffer)
+        analyzer.offer(sampleBuffer)
     }
 }
 
@@ -403,5 +373,372 @@ enum CameraError: LocalizedError {
         case .cannotUseCamera:
             return "Não consegui usar a câmera. Feche outros apps que usam a câmera e abra de novo."
         }
+    }
+}
+
+// MARK: - Controles Pro (14/12)
+
+/// O que a barra de cima mostra. Em A, o valor é o que a câmera está usando naquele instante.
+struct ProState: Equatable {
+    var isoAuto = true
+    var iso: Float = 100
+    var isoStops: [Float] = []
+    var shutterAuto = true
+    /// Em segundos (1/50 = 0,02).
+    var shutter: Double = 1.0 / 50.0
+    var shutterStops: [Double] = []
+    var whiteAuto = true
+    var kelvin: Float = 5600
+    var tint: Float = 0
+    var focusAuto = true
+    /// 0 = perto, 1 = longe.
+    var lens: Float = 0.5
+    /// Abertura da lente (só mostra: no celular ela é fixa).
+    var aperture: Float = 0
+    var canExposure = true
+    var canWhite = true
+    var canFocus = true
+    var height = 1080
+    var fps = 30
+    var fpsOptions: [Int] = [30]
+    var stabilize = false
+}
+
+/// O que o operador escolheu. Fica guardado no celular (abre como estava).
+struct ProWanted: Codable {
+    var isoAuto = true
+    var iso: Float = 400
+    var shutterAuto = true
+    var shutter: Double = 1.0 / 60.0
+    var whiteAuto = true
+    var kelvin: Float = 5600
+    var tint: Float = 0
+    var focusAuto = true
+    var lens: Float = 0.5
+    /// Toque longo: o foco manual pega a posição em que o automático parou.
+    var focusFromLens = false
+    var height = 1080
+    var fps = 30
+    var stabilize = false
+
+    private static let key = "somun.pro"
+
+    static func load() -> ProWanted {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let value = try? JSONDecoder().decode(ProWanted.self, from: data) else {
+            return ProWanted()
+        }
+        return value
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.key)
+        }
+    }
+}
+
+extension CameraController {
+    /// Os ISO e obturadores "de câmera" (o deslizante anda por eles).
+    static let isoList: [Float] = [25, 32, 40, 50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000,
+                                   1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400]
+    static let shutterList: [Double] = [24, 25, 30, 48, 50, 60, 90, 100, 120, 125, 180, 200, 250, 360, 500, 750,
+                                        1000, 1500, 2000, 3000, 4000, 8000].map { 1.0 / $0 }
+    static let fpsList = [24, 25, 30, 50, 60]
+
+    // MARK: Escolhas do operador (chamadas pela tela)
+
+    func setISO(auto: Bool, value: Float? = nil) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.wanted.isoAuto = auto
+            if let value { self.wanted.iso = value }
+            if !auto && value == nil, let device = self.device { self.wanted.iso = device.iso }
+            self.wanted.save()
+            self.applyExposureOnQueue()
+            self.readProOnQueue()
+        }
+    }
+
+    func setShutter(auto: Bool, value: Double? = nil) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.wanted.shutterAuto = auto
+            if let value { self.wanted.shutter = value }
+            if !auto && value == nil, let device = self.device {
+                self.wanted.shutter = CMTimeGetSeconds(device.exposureDuration)
+            }
+            self.wanted.save()
+            self.applyExposureOnQueue()
+            self.readProOnQueue()
+        }
+    }
+
+    /// Branco e matiz andam juntos: os dois em A, ou os dois fixos (o que não foi mexido fica onde estava).
+    func setWhite(auto: Bool, kelvin: Float? = nil, tint: Float? = nil) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if !auto && self.wanted.whiteAuto, let device = self.device {
+                let now = device.temperatureAndTintValues(for: device.deviceWhiteBalanceGains)
+                self.wanted.kelvin = now.temperature
+                self.wanted.tint = now.tint
+            }
+            self.wanted.whiteAuto = auto
+            if let kelvin { self.wanted.kelvin = kelvin }
+            if let tint { self.wanted.tint = tint }
+            self.wanted.save()
+            self.applyWhiteBalanceOnQueue()
+            self.readProOnQueue()
+        }
+    }
+
+    func setFocus(auto: Bool, lens: Float? = nil) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if !auto && self.wanted.focusAuto, let device = self.device {
+                self.wanted.lens = device.lensPosition
+            }
+            self.wanted.focusAuto = auto
+            self.wanted.focusFromLens = false
+            if let lens { self.wanted.lens = lens }
+            self.wanted.save()
+            self.applyFocusOnQueue()
+            self.readProOnQueue()
+        }
+    }
+
+    func setFormat(height: Int? = nil, fps: Int? = nil) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if let height { self.wanted.height = height }
+            if let fps { self.wanted.fps = fps }
+            self.wanted.save()
+            self.applyFormatOnQueue()
+            self.applyExposureOnQueue()
+            self.readProOnQueue()
+        }
+    }
+
+    func setStabilize(_ on: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.wanted.stabilize = on
+            self.wanted.save()
+            self.applyStabilizationOnQueue()
+            self.readProOnQueue()
+        }
+    }
+
+    // MARK: Aplicar na câmera (na sessionQueue)
+
+    func applyExposureOnQueue() {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if wanted.isoAuto && wanted.shutterAuto || !device.isExposureModeSupported(.custom) {
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                return
+            }
+            // Um em A e outro em manual: o relógio (proTick) acerta o que está em A pela medição da luz.
+            let iso = wanted.isoAuto ? device.iso : wanted.iso
+            let duration = wanted.shutterAuto ? CMTimeGetSeconds(device.exposureDuration) : wanted.shutter
+            device.setExposureModeCustom(duration: clampDuration(duration, device), iso: clampISO(iso, device),
+                                         completionHandler: nil)
+        } catch {
+            // A câmera ocupada: o próximo ajuste tenta de novo.
+        }
+    }
+
+    func applyWhiteBalanceOnQueue() {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if wanted.whiteAuto || !device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    device.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                return
+            }
+            let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: wanted.kelvin,
+                                                                               tint: wanted.tint)
+            var gains = device.deviceWhiteBalanceGains(for: values)
+            let top = device.maxWhiteBalanceGain
+            gains.redGain = min(max(gains.redGain, 1), top)
+            gains.greenGain = min(max(gains.greenGain, 1), top)
+            gains.blueGain = min(max(gains.blueGain, 1), top)
+            device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+        } catch {
+        }
+    }
+
+    func applyFocusOnQueue() {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if wanted.focusAuto || !device.isLockingFocusWithCustomLensPositionSupported {
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                return
+            }
+            if wanted.focusFromLens {
+                return /* ainda focando sozinho (toque longo) */
+            }
+            device.setFocusModeLocked(lensPosition: min(max(wanted.lens, 0), 1), completionHandler: nil)
+        } catch {
+        }
+    }
+
+    /// Resolução e quadros por segundo: o formato da câmera com esse tamanho que aceita esses quadros.
+    func applyFormatOnQueue() {
+        guard let device else { return }
+        let width: Int32 = wanted.height == 720 ? 1280 : 1920
+        let height: Int32 = wanted.height == 720 ? 720 : 1080
+        let fps = Double(wanted.fps)
+        let candidates = device.formats.filter { format in
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let type = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+            return size.width == width && size.height == height &&
+                (type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                    type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+                format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= fps && fps <= $0.maxFrameRate }
+        }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if let format = candidates.first(where: { $0 == device.activeFormat }) ?? candidates.first {
+                if format != device.activeFormat {
+                    device.activeFormat = format
+                }
+                let frame = CMTime(value: 1, timescale: CMTimeScale(wanted.fps))
+                device.activeVideoMinFrameDuration = frame
+                device.activeVideoMaxFrameDuration = frame
+            }
+            maxZoomOnQueue = min(device.activeFormat.videoMaxZoomFactor, zoomLimitValue * baseZoomOnQueue)
+            if device.videoZoomFactor > maxZoomOnQueue {
+                device.videoZoomFactor = maxZoomOnQueue
+            }
+        } catch {
+        }
+        applyStabilizationOnQueue()
+    }
+
+    func applyStabilizationOnQueue() {
+        guard let device, let connection = videoOutput.connection(with: .video),
+              connection.isVideoStabilizationSupported else { return }
+        let mode: AVCaptureVideoStabilizationMode =
+            wanted.stabilize && device.activeFormat.isVideoStabilizationModeSupported(.standard) ? .standard : .off
+        if connection.preferredVideoStabilizationMode != mode {
+            connection.preferredVideoStabilizationMode = mode
+        }
+    }
+
+    // MARK: O relógio: lê o que a câmera está usando e acerta o que está em A
+
+    func startProTimer() {
+        guard proTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: sessionQueue)
+        timer.schedule(deadline: .now() + 0.3, repeating: 0.25)
+        timer.setEventHandler { [weak self] in self?.proTick() }
+        timer.resume()
+        proTimer = timer
+    }
+
+    private func proTick() {
+        guard let device else { return }
+        // Toque longo terminou de focar: o manual fica nesse ponto.
+        if wanted.focusFromLens && !device.isAdjustingFocus {
+            wanted.lens = device.lensPosition
+            wanted.focusFromLens = false
+            wanted.save()
+            applyFocusOnQueue()
+        }
+        // Só um dos dois em manual: o outro anda devagar até a luz medida ficar no ponto.
+        if device.exposureMode == .custom && wanted.isoAuto != wanted.shutterAuto && !device.isAdjustingExposure {
+            let offset = Double(device.exposureTargetOffset)
+            if abs(offset) > 0.08 {
+                let step = pow(2.0, -offset * 0.6)
+                var iso = device.iso
+                var duration = CMTimeGetSeconds(device.exposureDuration)
+                if wanted.isoAuto {
+                    iso = clampISO(Float(Double(iso) * step), device)
+                } else {
+                    duration = CMTimeGetSeconds(clampDuration(duration * step, device))
+                }
+                do {
+                    try device.lockForConfiguration()
+                    device.setExposureModeCustom(duration: clampDuration(duration, device),
+                                                 iso: clampISO(iso, device), completionHandler: nil)
+                    device.unlockForConfiguration()
+                } catch {
+                }
+            }
+        }
+        readProOnQueue()
+    }
+
+    func readProOnQueue() {
+        guard let device else { return }
+        var state = ProState()
+        let format = device.activeFormat
+        state.canExposure = device.isExposureModeSupported(.custom)
+        state.canWhite = device.isLockingWhiteBalanceWithCustomDeviceGainsSupported
+        state.canFocus = device.isLockingFocusWithCustomLensPositionSupported
+        state.isoAuto = wanted.isoAuto || !state.canExposure
+        state.shutterAuto = wanted.shutterAuto || !state.canExposure
+        state.iso = device.iso
+        state.shutter = CMTimeGetSeconds(device.exposureDuration)
+        state.isoStops = Self.isoList.filter { $0 >= format.minISO && $0 <= format.maxISO }
+        let longest = min(CMTimeGetSeconds(format.maxExposureDuration), 1.0 / Double(max(wanted.fps, 1)))
+        let shortest = CMTimeGetSeconds(format.minExposureDuration)
+        state.shutterStops = Self.shutterList.filter { $0 >= shortest && $0 <= longest + 0.0001 }
+        state.whiteAuto = wanted.whiteAuto || !state.canWhite
+        if state.whiteAuto {
+            let now = device.temperatureAndTintValues(for: device.deviceWhiteBalanceGains)
+            state.kelvin = now.temperature
+            state.tint = now.tint
+        } else {
+            state.kelvin = wanted.kelvin
+            state.tint = wanted.tint
+        }
+        state.focusAuto = wanted.focusAuto || !state.canFocus
+        state.lens = device.lensPosition
+        state.aperture = device.lensAperture
+        state.height = Int(CMVideoFormatDescriptionGetDimensions(format.formatDescription).height)
+        let duration = CMTimeGetSeconds(device.activeVideoMinFrameDuration)
+        state.fps = duration > 0 ? Int((1.0 / duration).rounded()) : wanted.fps
+        state.fpsOptions = Self.fpsList.filter { fps in
+            device.formats.contains { candidate in
+                let size = CMVideoFormatDescriptionGetDimensions(candidate.formatDescription)
+                return Int(size.height) == wanted.height && size.width == (wanted.height == 720 ? 1280 : 1920) &&
+                    candidate.videoSupportedFrameRateRanges.contains {
+                        $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate
+                    }
+            }
+        }
+        state.stabilize = wanted.stabilize
+        DispatchQueue.main.async {
+            if self.pro != state {
+                self.pro = state
+            }
+        }
+    }
+
+    private func clampISO(_ value: Float, _ device: AVCaptureDevice) -> Float {
+        min(max(value, device.activeFormat.minISO), device.activeFormat.maxISO)
+    }
+
+    /// Nunca mais longo que um quadro (senão a imagem fica lenta).
+    private func clampDuration(_ seconds: Double, _ device: AVCaptureDevice) -> CMTime {
+        let format = device.activeFormat
+        let longest = min(CMTimeGetSeconds(format.maxExposureDuration), 1.0 / Double(max(wanted.fps, 1)))
+        let shortest = CMTimeGetSeconds(format.minExposureDuration)
+        let value = min(max(seconds.isFinite ? seconds : longest, shortest), longest)
+        return CMTime(seconds: value, preferredTimescale: 1_000_000)
     }
 }

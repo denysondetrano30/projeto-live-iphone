@@ -330,6 +330,8 @@ final class H264Encoder {
     /// Internet piorou (26/11): taxa menor enquanto o Wi-Fi estiver fraco (o tamanho da imagem não
     /// muda, para a câmera não encolher nas entradas do computador).
     private var low = false
+    private var sessionWidth: Int32 = 0
+    private var sessionHeight: Int32 = 0
     static let normalBitRate = 6_000_000
     static let lowBitRate = 2_500_000
 
@@ -374,19 +376,34 @@ final class H264Encoder {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
+        let width = Int32(CVPixelBufferGetWidth(imageBuffer))
+        let height = Int32(CVPixelBufferGetHeight(imageBuffer))
         lock.lock()
+        // Trocou a resolução nos ajustes (14/12): codificador novo, começando com quadro inteiro.
+        var stale: VTCompressionSession?
+        if session != nil && (width != sessionWidth || height != sessionHeight) {
+            stale = session
+            session = nil
+            forceKeyFrame = true
+        }
         if session == nil {
             session = makeSession(
-                width: Int32(CVPixelBufferGetWidth(imageBuffer)),
-                height: Int32(CVPixelBufferGetHeight(imageBuffer)),
+                width: width,
+                height: height,
                 bitRate: low ? Self.lowBitRate : Self.normalBitRate
             )
+            sessionWidth = width
+            sessionHeight = height
         }
         let session = self.session
         let force = forceKeyFrame
         forceKeyFrame = false
         lock.unlock()
 
+        if let stale {
+            VTCompressionSessionCompleteFrames(stale, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(stale)
+        }
         guard let session else { return }
 
         // PTS = relógio do iPhone na hora em que o quadro foi filmado (veja `PhoneClock`).

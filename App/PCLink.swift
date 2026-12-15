@@ -25,7 +25,7 @@ final class PCLink: ObservableObject {
     }
 
     static let port = 9000
-    static let appVersion = "0.12"
+    static let appVersion = "0.13"
 
     @Published private(set) var state: State = .starting
     @Published private(set) var pairing: Pairing?
