@@ -3,6 +3,7 @@ import Foundation
 /// Dados lidos do QR code de uma fonte "Celular (Projeto Live)" no OBS.
 ///
 /// Formato do QR code: `projetolive://pair?v=1&p=PORTA&k=SENHA&h=IP1,IP2&n=NOME-DA-FONTE`
+/// ou o link do cam. (20/12): `https://…/cam/#CÓDIGO&v=1&p=PORTA&k=SENHA&h=IP1,IP2&n=NOME`
 struct Pairing: Codable, Equatable {
     var hosts: [String]
     var port: Int
@@ -10,6 +11,14 @@ struct Pairing: Codable, Equatable {
     var sourceName: String
 
     static func parse(_ text: String) -> Pairing? {
+        // 20/12: o QR do cam. é o link da página da câmera (…/cam/#CÓDIGO&v=1&p=…&k=…&h=…&n=…).
+        // A câmera comum do celular abre a página; aqui vale a parte depois do código.
+        var text = text
+        if text.hasPrefix("https://"), let hash = text.firstIndex(of: "#") {
+            let fragment = text[text.index(after: hash)...]
+            guard let amp = fragment.firstIndex(of: "&") else { return nil }
+            text = "projetolive://pair?" + String(fragment[fragment.index(after: amp)...])
+        }
         guard let components = URLComponents(string: text),
               components.scheme == "projetolive",
               components.host == "pair" else {
